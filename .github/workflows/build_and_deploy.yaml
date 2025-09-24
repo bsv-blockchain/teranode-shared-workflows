@@ -1,0 +1,146 @@
+name: build-deploy
+on:
+  workflow_call:
+    inputs:
+      architectures:
+        description: "List of architectures in double quotes to build on"
+        required: false
+        type: string
+        default: '["amd64", "arm64"]'
+      build_args:
+        description: "Optional build arguments to pass to the build action"
+        required: false
+        type: string
+      create_manifest:
+        description: "Whether to create manifest or not"
+        required: false
+        type: boolean
+        default: true
+      repo:
+        description: "Repository name for container images (defaults to calling repo name)"
+        required: false
+        type: string
+      file:
+        description: 'location to dockerfile'
+        required: false
+        type: string
+        default: './Dockerfile'
+      image_prefix:
+        description: 'Prefix identifier for the container image'
+        required: false
+        type: string
+      push:
+        description: "Push built images to repository"
+        required: false
+        type: boolean
+        default: true
+      repository:
+        description: "GitHub organization/repository"
+        required: true
+        type: string
+      runner:
+        description: "GitHub runner configuration to use"
+        required: false
+        type: string
+        default: "ubuntu-runner"
+      runner_labels:
+        description: "JSON string mapping architecture names to runner labels, e.g. '{\"amd64\":\"ubuntu-runner\",\"arm64\":\"arm-runner\",\"manifest\":\"ubuntu-latest\"}'"
+        required: false
+        type: string
+        default: "{}"
+      tag_latest:
+        description: "Tag images with latest tags"
+        required: true
+        type: boolean
+      use_short_sha_tag:
+        description: "Use short SHA GitHub tag for release identifier"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  # Get version tag and run scans
+  get_tag:
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_tag: ${{ steps.deployment_tag.outputs.id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Determine deployment tag
+        id: deployment_tag
+        run: |
+          echo "github.event_name is ${{ github.event_name }}"
+          echo "github.sha is ${{ github.sha }}"
+          echo "github.ref is ${{ github.ref }}"
+          echo "github.ref_name is ${{ github.ref_name }}"
+          echo "github.ref_type is ${{ github.ref_type }}"
+          if [[ '${{ github.ref_type }}' == 'tag' ]]; then
+            export tag=${{ github.ref_name }}
+            echo "version tag is $tag"
+            echo "id=$tag" >> $GITHUB_OUTPUT
+          elif [[ '${{ github.event_name }}' == 'pull_request' ]]; then
+            export tag=${{ github.event.pull_request.head.sha }}
+            echo "version tag is $tag"
+            echo "id=$tag" >> $GITHUB_OUTPUT
+          else
+            # If a boolean is set, use short sha tag
+            if [[ '${{ inputs.use_short_sha_tag }}' == 'true' ]]; then
+              export tag=${{ github.sha }}
+              echo "version tag is $tag"
+              echo "id=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+            else            
+              export tag=${{ github.sha }}
+              echo "version tag is $tag"
+              echo "id=$tag" >> $GITHUB_OUTPUT
+            fi
+          fi
+      - name: Scan codebase
+        uses: anchore/scan-action@v6
+        id: scan-action
+        with:
+          path: '.'
+          fail-build: false
+          severity-cutoff: 'medium'
+      - name: Inspect scan-action SARIF report
+        run: cat ${{ steps.scan-action.outputs.sarif }}
+
+  # Build image for AMD64 and ARM64
+  build:
+    needs: [ get_tag ]
+    strategy:
+      matrix:
+        arch: ${{ fromJson(inputs.architectures) }}
+    uses: ./.github/workflows/build_step.yaml
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      file: ${{ inputs.file }}
+      image_prefix: ${{ inputs.image_prefix }}
+      tag_latest: ${{ inputs.tag_latest }}
+      arch: ${{ matrix.arch }}
+      tag: ${{ needs.get_tag.outputs.deployment_tag }}
+      repo: ${{ inputs.repo || github.event.repository.name }}
+      build_args: ${{ inputs.build_args }}
+      runner: ${{ fromJSON(inputs.runner_labels)[matrix.arch] || inputs.runner }}
+      push: ${{ inputs.push }}
+
+  # Create manifest and push
+  create_manifest:
+    if: ${{ inputs.create_manifest && inputs.push }}
+    needs: [ build, get_tag ]
+    uses: ./.github/workflows/manifest_step.yaml
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      image_prefix: ${{ inputs.image_prefix }}
+      tag_latest: ${{ inputs.tag_latest }}
+      tag: ${{ needs.get_tag.outputs.deployment_tag }}
+      repo: ${{ inputs.repo || github.event.repository.name }}
+      runner: ${{ fromJSON(inputs.runner_labels)['manifest'] || inputs.runner }}
